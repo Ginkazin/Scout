@@ -9,8 +9,9 @@ from urllib.request import (
     Request,
     build_opener,
 )
+from collectors.database import create_database_collector
 from collectors.infrastructure import InfrastructureCollector
-from config import load_configuration
+from config import load_configuration, load_database_configuration
 
 
 AGENT_VERSION = "1.0.0"
@@ -80,11 +81,18 @@ def send_heartbeat(opener, api_url: str, token: str) -> bool:
     logger.info("Heartbeat aceito pela API.")
     return True
 
-def send_metrics(opener, api_url: str, token: str, metrics: dict) -> bool:
+def send_metrics(
+    opener,
+    api_url: str,
+    token: str,
+    metrics: dict,
+    path: str = "/agent/metrics",
+    summary: str = "Métricas enviadas.",
+) -> bool:
     payload = json.dumps(metrics).encode("utf-8")
 
     request = Request(
-        url=f"{api_url}/agent/metrics",
+        url=f"{api_url}{path}",
         data=payload,
         headers={
             "Authorization": f"Bearer {token}",
@@ -116,7 +124,7 @@ def send_metrics(opener, api_url: str, token: str, metrics: dict) -> bool:
             elif exc.code == 409:
                 logger.warning(
                     "Métricas recusadas: o tipo deste Agent não "
-                    "envia métricas de infraestrutura."
+                    "corresponde a este tipo de métrica."
                 )
             elif exc.code == 422:
                 # Coleta fora do contrato da API (ex.: versão de agente desatualizada).
@@ -138,13 +146,21 @@ def send_metrics(opener, api_url: str, token: str, metrics: dict) -> bool:
         )
         return False
 
-    logger.info(
-        "Métricas enviadas: CPU %.1f%%, memória %.1f%%, disco %.1f%%.",
-        metrics["cpu_usage"],
-        metrics["memory_usage"],
-        metrics["disk_usage"],
-    )
+    logger.info("%s", summary)
     return True
+
+def infrastructure_summary(metrics: dict) -> str:
+    return (
+        f"Métricas enviadas: CPU {metrics['cpu_usage']:.1f}%, "
+        f"memória {metrics['memory_usage']:.1f}%, disco {metrics['disk_usage']:.1f}%."
+    )
+
+def database_summary(metrics: dict) -> str:
+    return (
+        f"Métricas do banco enviadas: latência {metrics['latency_ms']:.1f} ms, "
+        f"conexões {metrics['active_connections']}/{metrics['max_connections']}, "
+        f"bloqueadas {metrics['blocked_sessions']}, lentas {metrics['slow_queries']}."
+    )
 
 def collect_infrastructure(collector: InfrastructureCollector) -> dict | None:
     # Uma falha de leitura do sistema nunca pode derrubar o serviço do agente.
@@ -152,6 +168,19 @@ def collect_infrastructure(collector: InfrastructureCollector) -> dict | None:
         return collector.collect()
     except Exception:
         logger.exception("Falha ao coletar métricas de infraestrutura.")
+        return None
+
+def collect_database(collector) -> dict | None:
+    # Banco fora do ar, senha errada ou rede: registra e tenta no próximo ciclo.
+    # A mensagem do driver não contém a senha.
+    try:
+        return collector.collect()
+    except Exception as exc:
+        logger.warning(
+            "Não foi possível consultar o banco monitorado: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
         return None
 
 def fetch_runtime_config(
@@ -266,6 +295,8 @@ def main() -> int:
     opener = build_opener(NoRedirectHandler())
     previous_configuration = None
     infrastructure_collector = None
+    database_collector = None
+    database_config_error = False
 
     logger.info(
         "Scout Agent %s iniciado em %s.",
@@ -322,7 +353,36 @@ def main() -> int:
                             metrics = collect_infrastructure(infrastructure_collector)
 
                             if metrics is not None and heartbeat_ok:
-                                send_metrics(opener, api_url, token, metrics)
+                                send_metrics(
+                                    opener, api_url, token, metrics,
+                                    summary=infrastructure_summary(metrics),
+                                )
+
+                    elif agent_type == "DATABASE":
+                        if database_collector is None and not database_config_error:
+                            try:
+                                database_collector = create_database_collector(
+                                    load_database_configuration()
+                                )
+                                logger.info(
+                                    "Monitoramento de banco configurado: %s.",
+                                    database_collector.engine,
+                                )
+                            except ValueError as exc:
+                                # Configuração local errada não se corrige sozinha:
+                                # avisa uma vez e só tenta de novo ao reiniciar o serviço.
+                                logger.error("%s", exc)
+                                database_config_error = True
+
+                        if database_collector is not None:
+                            metrics = collect_database(database_collector)
+
+                            if metrics is not None and heartbeat_ok:
+                                send_metrics(
+                                    opener, api_url, token, metrics,
+                                    path="/agent/database-metrics",
+                                    summary=database_summary(metrics),
+                                )
 
             elapsed = time.monotonic() - cycle_start
             remaining = max(

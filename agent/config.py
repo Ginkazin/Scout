@@ -1,4 +1,5 @@
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 import tomllib
 from urllib.parse import urlsplit
@@ -80,15 +81,12 @@ def validate_token(value: str) -> str:
     return token
 
 
-def load_configuration() -> tuple[str, str]:
+def read_config_file() -> tuple[Path, dict] | None:
+    """Lê o TOML apontado por SCOUT_CONFIG_FILE; None no modo de desenvolvimento."""
     config_file = os.getenv("SCOUT_CONFIG_FILE")
 
     if config_file is None:
-        # Desenvolvimento: usa somente o ambiente do processo.
-        api_url = os.getenv("SCOUT_API_URL", "")
-        token = os.getenv("SCOUT_AGENT_TOKEN", "")
-
-        return validate_api_url(api_url), validate_token(token)
+        return None
 
     if not config_file.strip():
         raise ValueError("SCOUT_CONFIG_FILE não pode estar vazio.")
@@ -114,6 +112,21 @@ def load_configuration() -> tuple[str, str]:
             "O arquivo de configuração possui TOML inválido."
         ) from None
 
+    return config_path, configuration
+
+
+def load_configuration() -> tuple[str, str]:
+    loaded = read_config_file()
+
+    if loaded is None:
+        # Desenvolvimento: usa somente o ambiente do processo.
+        api_url = os.getenv("SCOUT_API_URL", "")
+        token = os.getenv("SCOUT_AGENT_TOKEN", "")
+
+        return validate_api_url(api_url), validate_token(token)
+
+    config_path, configuration = loaded
+
     api_url = configuration.get("api_url")
     token_file = configuration.get("token_file")
 
@@ -135,3 +148,86 @@ def load_configuration() -> tuple[str, str]:
     )
 
     return validate_api_url(api_url), validate_token(token)
+
+SUPPORTED_DATABASE_ENGINES = ("POSTGRESQL",)
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+@dataclass(frozen=True)
+class DatabaseConfig:
+    engine: str
+    host: str
+    port: int
+    name: str
+    user: str
+    # repr=False: a senha nunca aparece em log ou mensagem de erro.
+    password: str = field(repr=False)
+    ssl: bool
+
+    @property
+    def is_local(self) -> bool:
+        # Banco na mesma máquina do agente: dá para medir a memória dos processos.
+        return self.host in LOCAL_HOSTS
+
+
+def load_database_configuration() -> DatabaseConfig:
+    """Lê a seção [database] do TOML. A credencial fica só no servidor do cliente;
+    nunca é enviada ao Scout."""
+    loaded = read_config_file()
+
+    if loaded is None:
+        raise ValueError(
+            "O monitoramento de banco exige SCOUT_CONFIG_FILE com a seção [database]."
+        )
+
+    config_path, configuration = loaded
+    section = configuration.get("database")
+
+    if not isinstance(section, dict):
+        raise ValueError("Informe a seção [database] na configuração.")
+
+    engine = section.get("engine")
+    if engine not in SUPPORTED_DATABASE_ENGINES:
+        raise ValueError(
+            "database.engine não suportado. Valores aceitos: "
+            + ", ".join(SUPPORTED_DATABASE_ENGINES) + "."
+        )
+
+    text_fields = {}
+    for key in ("host", "name", "user", "password_file"):
+        value = section.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Informe database.{key} como texto na configuração.")
+        text_fields[key] = value.strip()
+
+    port = section.get("port", 5432)
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise ValueError("database.port precisa ser um número entre 1 e 65535.")
+
+    ssl = section.get("ssl", False)
+    if not isinstance(ssl, bool):
+        raise ValueError("database.ssl precisa ser true ou false.")
+
+    password_path = Path(text_fields["password_file"])
+    if not password_path.is_absolute():
+        password_path = config_path.parent / password_path
+
+    # Só remove a quebra de linha final; espaços podem fazer parte da senha.
+    password = read_text_file(
+        password_path,
+        limit=4096,
+        description="o arquivo da senha do banco",
+    ).rstrip("\r\n")
+
+    if not password:
+        raise ValueError("O arquivo da senha do banco está vazio.")
+
+    return DatabaseConfig(
+        engine=engine,
+        host=text_fields["host"],
+        port=port,
+        name=text_fields["name"],
+        user=text_fields["user"],
+        password=password,
+        ssl=ssl,
+    )
