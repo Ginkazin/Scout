@@ -25,7 +25,7 @@ async def create_agent(
     service: AgentService = Depends(get_agent_service),
 ):
     try:
-        agent, token = await service.create(server_id=server_id,current_user=current_user,data=data,)
+        agent, installation = await service.create(server_id=server_id,current_user=current_user,data=data,)
     except NotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -43,7 +43,8 @@ async def create_agent(
 
     return AgentCreateResponse(
         **agent_data.model_dump(),
-        token=token,
+        installation_code=installation.installation_code,
+        installation_code_expires_at=installation.expires_at,
     )
 
 # Rota para obter informações de um agente específico, garantindo que ele pertença ao usuário atual.

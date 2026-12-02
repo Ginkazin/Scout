@@ -15,10 +15,12 @@ import pytest_asyncio
 from sqlalchemy import DateTime, delete, func, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.agent_installation_security import hash_installation_code
 from app.core.agent_security import generate_agent_token, parse_agent_token, verify_agent_secret
 from app.core.exceptions import ConflictError, UnauthorizedError
 from app.core.security import DUMMY_PASSWORD_HASH, create_access_token
 from app.models.agent import Agent, AgentStatus
+from app.models.agent_installation import AgentInstallation
 from app.models.alert import Alert, AlertSeverity
 from app.models.customer import Customer
 from app.models.metric import Metric
@@ -30,7 +32,7 @@ from app.repositories.agent_repository import AgentRepository
 import app.repositories.agent_repository as agent_repository_module
 from app.repositories.server_repository import ServerRepository
 from app.schemas.agent_schema import AgentCreate, AgentHeartbeat
-from app.services.agent_service import AgentService
+from app.services.agent_service import INSTALATION_CODE_TTL_SECONDS, AgentService
 
 
 @pytest_asyncio.fixture
@@ -56,13 +58,28 @@ async def owner(owner_factory):
     return await owner_factory()
 
 
-@pytest_asyncio.fixture
-async def created_agent(client, db_session, owner):
-    response = await client.post(f"/servers/{owner[1].id}/agent", headers=owner[2], json={"agent_type": "INFRASTRUCTURE"})
+async def activate_token(client, installation_code, os_family="LINUX"):
+    """Troca o código de instalação pelo token, como o instalador fará."""
+    response = await client.post("/agent/activate", json={
+        "installation_code": installation_code, "os_family": os_family,
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["token"]
+
+
+async def create_active_agent(client, server_id, headers, agent_type="INFRASTRUCTURE", os_family="LINUX"):
+    response = await client.post(f"/servers/{server_id}/agent", headers=headers, json={"agent_type": agent_type})
     assert response.status_code == 201, response.text
     body = response.json()
+    return body, await activate_token(client, body["installation_code"], os_family)
+
+
+@pytest_asyncio.fixture
+async def created_agent(client, db_session, owner):
+    body, token = await create_active_agent(client, owner[1].id, owner[2])
     agent = await db_session.get(Agent, UUID(body["id"]))
-    return agent, body["token"]
+    await db_session.refresh(agent)
+    return agent, token
 
 
 def bearer(token):
@@ -70,8 +87,8 @@ def bearer(token):
 
 
 def assert_no_secrets(response):
-    assert "token" not in response.json()
-    assert "token_hash" not in response.json()
+    for field in ("token", "token_hash", "installation_code", "code_hash"):
+        assert field not in response.json()
 
 
 async def heartbeat(client, token, **payload):
@@ -79,7 +96,8 @@ async def heartbeat(client, token, **payload):
                              json={"version": "2.0.0", **payload})
 
 
-async def test_create_pending_agent_and_store_only_hash(client, db_session, owner):
+async def test_create_returns_installation_code_and_never_runtime_token(client, db_session, owner):
+    started = await db_session.scalar(select(func.clock_timestamp()))
     response = await client.post(f"/servers/{owner[1].id}/agent", headers=owner[2], json={"agent_type": "INFRASTRUCTURE"})
     assert response.status_code == 201, response.text
     assert response.headers["cache-control"] == "no-store"
@@ -88,12 +106,47 @@ async def test_create_pending_agent_and_store_only_hash(client, db_session, owne
     assert body["status"] == "PENDING"
     assert body["last_seen_at"] is None
     assert body["auto_update"] is False
-    assert "token_hash" not in body
-    agent_id, secret = parse_agent_token(body["token"])
+    assert "token" not in body and "token_hash" not in body and "code_hash" not in body
+    assert body["installation_code"].startswith("scout_install_")
+
+    agent = await db_session.get(Agent, UUID(body["id"]))
+    installation = await db_session.scalar(
+        select(AgentInstallation).where(AgentInstallation.agent_id == agent.id))
+    # Só hashes no banco; o código vale 30 min e ainda não foi usado.
+    assert installation.code_hash == hash_installation_code(body["installation_code"])
+    assert installation.consumed_at is None
+    expires_at = datetime.fromisoformat(body["installation_code_expires_at"].replace("Z", "+00:00"))
+    assert expires_at == installation.expires_at
+    assert expires_at >= started + timedelta(seconds=INSTALATION_CODE_TTL_SECONDS)
+
+    # O código não é credencial de runtime, e nenhum token autentica antes da ativação.
+    assert (await heartbeat(client, body["installation_code"])).status_code == 401
+    assert (await heartbeat(client, generate_agent_token(agent.id)[0])).status_code == 401
+
+    token = await activate_token(client, body["installation_code"])
+    agent_id, secret = parse_agent_token(token)
     assert str(agent_id) == body["id"]
-    agent = await db_session.get(Agent, agent_id)
+    await db_session.refresh(agent)
     assert agent.token_hash == hashlib.sha256(secret.encode("ascii")).hexdigest()
-    assert agent.token_hash not in (body["token"], secret)
+    assert (await heartbeat(client, token)).status_code == 200
+
+
+async def test_create_rolls_back_agent_when_code_issue_fails(client, db_session, owner, monkeypatch):
+    async def fail(*args, **kwargs):
+        raise RuntimeError("falha simulada ao emitir código")
+
+    monkeypatch.setattr(AgentInstallationRepository, "replace_code", fail)
+    savepoint = await db_session.begin_nested()
+    with pytest.raises(RuntimeError):
+        await AgentService(
+            agent_repository=AgentRepository(db_session),
+            server_repository=ServerRepository(db_session),
+            installation_repository=AgentInstallationRepository(db_session),
+        ).create(owner[1].id, owner[0], AgentCreate(agent_type="INFRASTRUCTURE"))
+    # get_db faz rollback da transação inteira quando o service lança exceção.
+    await savepoint.rollback()
+    assert await db_session.scalar(
+        select(func.count()).select_from(Agent).where(Agent.server_id == owner[1].id)) == 0
 
 
 async def test_duplicate_creation_preserves_original_credential(client, db_session, owner, created_agent):
@@ -111,9 +164,7 @@ async def test_duplicate_creation_preserves_original_credential(client, db_sessi
 async def test_agents_receive_independent_tokens(client, owner, owner_factory, created_agent):
     agent, token = created_agent
     _, server, headers = await owner_factory()
-    response = await client.post(f"/servers/{server.id}/agent", headers=headers, json={"agent_type": "INFRASTRUCTURE"})
-    assert response.status_code == 201
-    other_token = response.json()["token"]
+    _, other_token = await create_active_agent(client, server.id, headers)
     assert parse_agent_token(token)[1] != parse_agent_token(other_token)[1]
     # Um segredo de outro Agent não autentica com o ID do primeiro.
     mixed = f"scout_{agent.id}.{parse_agent_token(other_token)[1]}"
@@ -148,10 +199,9 @@ async def test_agent_creation_requires_classified_server(
         f"/servers/{server.id}", headers=headers, json={"os_family": os_family}
     )
     assert classified.status_code == 200
-    response = await client.post(path, headers=headers, json=payload)
-    assert response.status_code == 201, response.text
-    assert response.json()["agent_type"] == agent_type
-    assert (await heartbeat(client, response.json()["token"])).status_code == 200
+    body, token = await create_active_agent(client, server.id, headers, agent_type, os_family)
+    assert body["agent_type"] == agent_type
+    assert (await heartbeat(client, token)).status_code == 200
 
 
 async def test_unclassified_foreign_server_still_returns_404(client, db_session, owner, owner_factory):
@@ -335,12 +385,7 @@ async def test_management_requires_user_jwt(client, owner, created_agent, operat
 async def test_agent_type_is_persisted_and_preserved_through_lifecycle(
     client, db_session, owner, agent_type
 ):
-    response = await client.post(
-        f"/servers/{owner[1].id}/agent", headers=owner[2],
-        json={"agent_type": agent_type},
-    )
-    assert response.status_code == 201, response.text
-    body = response.json()
+    body, token = await create_active_agent(client, owner[1].id, owner[2], agent_type)
     assert body["agent_type"] == agent_type
     agent = await db_session.get(Agent, UUID(body["id"]))
     assert agent.agent_type.value == agent_type
@@ -349,14 +394,14 @@ async def test_agent_type_is_persisted_and_preserved_through_lifecycle(
     assert fetched.status_code == 200
     assert fetched.json()["agent_type"] == agent_type
     assert_no_secrets(fetched)
-    beat = await heartbeat(client, body["token"])
+    beat = await heartbeat(client, token)
     assert beat.status_code == 200, beat.text
     assert beat.json()["agent_type"] == agent_type
     assert beat.json()["status"] == "ONLINE"
 
     # Tipo é configuração de criação, não uma informação que o heartbeat redefine.
     injected = await heartbeat(
-        client, body["token"],
+        client, token,
         agent_type="DATABASE" if agent_type == "INFRASTRUCTURE" else "INFRASTRUCTURE",
     )
     assert injected.status_code == 422
@@ -395,17 +440,15 @@ async def test_agent_types_on_separate_servers_are_independent(client, db_sessio
     await db_session.flush()
     agents = []
     for server, agent_type in ((first_server, "INFRASTRUCTURE"), (second_server, "DATABASE")):
-        response = await client.post(
-            f"/servers/{server.id}/agent", headers=headers, json={"agent_type": agent_type}
-        )
-        assert response.status_code == 201, response.text
-        agents.append(response.json())
-    assert agents[0]["id"] != agents[1]["id"]
-    assert agents[0]["token"] != agents[1]["token"]
-    assert (await heartbeat(client, agents[0]["token"])).status_code == 200
-    untouched = await client.get(f"/agents/{agents[1]['id']}", headers=headers)
+        agents.append(await create_active_agent(client, server.id, headers, agent_type))
+    (first, first_token), (second, second_token) = agents
+    assert first["id"] != second["id"]
+    assert first["installation_code"] != second["installation_code"]
+    assert first_token != second_token
+    assert (await heartbeat(client, first_token)).status_code == 200
+    untouched = await client.get(f"/agents/{second['id']}", headers=headers)
     assert untouched.json()["status"] == "PENDING"
-    assert (await heartbeat(client, agents[1]["token"])).status_code == 200
+    assert (await heartbeat(client, second_token)).status_code == 200
 
     duplicate = await client.post(
         f"/servers/{first_server.id}/agent", headers=headers, json={"agent_type": "DATABASE"}
@@ -507,9 +550,8 @@ async def test_delete_preserves_server_history_and_other_agent(
     db_session.add_all([metric, alert])
     await db_session.flush()
     _, other_server, other_headers = await owner_factory()
-    other_response = await client.post(f"/servers/{other_server.id}/agent", headers=other_headers, json={"agent_type": "INFRASTRUCTURE"})
-    assert other_response.status_code == 201
-    other_id = UUID(other_response.json()["id"])
+    other_body, other_token = await create_active_agent(client, other_server.id, other_headers)
+    other_id = UUID(other_body["id"])
 
     response = await client.delete(f"/agents/{agent.id}", headers=owner[2])
     assert response.status_code == 204
@@ -520,7 +562,7 @@ async def test_delete_preserves_server_history_and_other_agent(
     assert metric.server_id == server.id and metric.network_in_bytes == 123
     assert alert.server_id == server.id and alert.metric_value == 90
     assert (await client.get(f"/agents/{other_id}", headers=other_headers)).status_code == 200
-    assert (await heartbeat(client, other_response.json()["token"])).status_code == 200
+    assert (await heartbeat(client, other_token)).status_code == 200
 
 
 async def test_recreate_agent_issues_new_credential_and_rejects_old_token(
@@ -529,17 +571,16 @@ async def test_recreate_agent_issues_new_credential_and_rejects_old_token(
     old_agent, old_token = created_agent
     old_id, old_hash = old_agent.id, old_agent.token_hash
     assert (await client.delete(f"/agents/{old_id}", headers=owner[2])).status_code == 204
-    response = await client.post(f"/servers/{owner[1].id}/agent", headers=owner[2], json={"agent_type": "INFRASTRUCTURE"})
-    assert response.status_code == 201, response.text
-    body = response.json()
+    body, token = await create_active_agent(client, owner[1].id, owner[2])
     assert body["id"] != str(old_id)
-    assert body["token"] != old_token
+    assert token != old_token
     assert body["status"] == "PENDING"
     assert body["last_seen_at"] is None
     new_agent = await db_session.get(Agent, UUID(body["id"]))
+    await db_session.refresh(new_agent)
     assert new_agent.token_hash != old_hash
     assert (await heartbeat(client, old_token)).status_code == 401
-    assert (await heartbeat(client, body["token"])).status_code == 200
+    assert (await heartbeat(client, token)).status_code == 200
     assert await db_session.scalar(
         select(func.count()).select_from(Agent).where(Agent.server_id == owner[1].id)
     ) == 1
@@ -728,9 +769,9 @@ async def test_concurrent_creation_allows_only_one_agent(committed_server):
             )
             user = await session.get(User, user_id)
             try:
-                agent, token = await service.create(server_id, user, AgentCreate(agent_type="INFRASTRUCTURE"))
+                agent, installation = await service.create(server_id, user, AgentCreate(agent_type="INFRASTRUCTURE"))
                 await session.commit()
-                return "created", agent.id, token
+                return "created", agent.id, installation.installation_code
             except ConflictError:
                 await session.rollback()
                 return "conflict", None, None
@@ -742,7 +783,10 @@ async def test_concurrent_creation_allows_only_one_agent(committed_server):
         assert len(agents) == 1
         winner = next(result for result in results if result[0] == "created")
         assert agents[0].id == winner[1]
-        assert verify_agent_secret(parse_agent_token(winner[2])[1], agents[0].token_hash)
+        # Só o vencedor tem código de instalação, e ele é o código entregue.
+        installations = (await session.scalars(select(AgentInstallation))).all()
+        assert [i.code_hash for i in installations if i.agent_id == winner[1]] == [
+            hash_installation_code(winner[2])]
 
 
 @pytest.mark.parametrize("change", ["disable", "credential-change", "delete"])

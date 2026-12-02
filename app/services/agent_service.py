@@ -25,7 +25,7 @@ class AgentService:
         self.installation_repository = installation_repository
 
     # Método para criar um novo agente associado a um servidor.
-    async def create(self,server_id: UUID,current_user: User,data:AgentCreate,) -> tuple[Agent, str]:
+    async def create(self,server_id: UUID,current_user: User,data:AgentCreate,) -> tuple[Agent, AgentInstallationCodeResponse]:
         # Confirma que o servidor pertence ao usuário.
         server = await self.server_repository.get_by_id_and_user_id(
             server_id=server_id,
@@ -47,7 +47,10 @@ class AgentService:
 
         # O UUID precisa existir antes da geração do token.
         agent_id = uuid4()
-        token, token_hash = generate_agent_token(agent_id)
+        # token_hash é obrigatório no banco, então gravamos o hash de um token
+        # descartado: ninguém o conhece, logo nada autentica até a ativação,
+        # que gera e entrega o token real.
+        _, token_hash = generate_agent_token(agent_id)
 
         agent = Agent(
             id=agent_id,
@@ -65,8 +68,20 @@ class AgentService:
                 "Não foi possível criar o agente por conflito de dados"
             ) from exc
 
-        # Somente o hash é persistido. O token será entregue na criação.
-        return agent, token
+        # Emite o código de instalação na mesma transação: se falhar, o agente
+        # também não é criado. Só o hash do código é persistido.
+        code, code_hash = generate_installation_code()
+        installation = await self.installation_repository.replace_code(
+            agent_id=agent.id,
+            code_hash=code_hash,
+            expires_in_seconds=INSTALATION_CODE_TTL_SECONDS,
+        )
+
+        return agent, AgentInstallationCodeResponse(
+            agent_id=agent.id,
+            installation_code=code,
+            expires_at=installation.expires_at,
+        )
 
     # Método para obter um agente pelo ID, garantindo que ele pertença ao usuário atual.
     async def get_by_id(self,agent_id: UUID,current_user: User,) -> Agent:

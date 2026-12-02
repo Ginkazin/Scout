@@ -26,9 +26,12 @@ class AgentResponse(BaseResponseSchema):
 class AgentHeartbeat(BaseSchema):
     version: str = Field(min_length=1, max_length=20)
 
-#class AgentCreateResponse é uma classe para representar a resposta de criação de um agente, herdando os campos da classe AgentResponse e adicionando o campo token.
+# class AgentCreateResponse representa a resposta de criação de um agente.
+# Não entrega o token definitivo: devolve só o código de instalação (uso único, 30 min),
+# que o instalador troca pelo token em POST /agent/activate.
 class AgentCreateResponse(AgentResponse):
-    token: str
+    installation_code: str
+    installation_code_expires_at: datetime
 
 # class AgentUpdateResponse é uma classe para representar a resposta de atualização de um agente, herdando os campos da classe AgentResponse.
 class AgentRuntimeConfig(BaseSchema):
