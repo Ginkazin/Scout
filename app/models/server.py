@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from app.models.customer import Customer
     from app.models.agent import Agent
     from app.models.metric import Metric
+    from app.models.database_metric import DatabaseMetric
     from app.models.alert import Alert
 
 #class ServerType define os diferentes tipos de servidores que podem ser registrados no sistema.
@@ -64,6 +65,12 @@ class Server(BaseModel):
         lazy="selectin",
     )
     metrics: Mapped[list["Metric"]] = relationship(
+        back_populates="server",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    database_metrics: Mapped[list["DatabaseMetric"]] = relationship(
         back_populates="server",
         cascade="all, delete-orphan",
         passive_deletes=True,

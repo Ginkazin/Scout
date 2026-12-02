@@ -7,6 +7,7 @@ from sqlalchemy import delete, select, text
 
 from app.core.database import SessionLocal
 from app.models.customer import Customer
+from app.models.database_metric import DatabaseMetric
 from app.models.metric import Metric
 from app.models.plan import Plan
 from app.models.server import Server
@@ -69,19 +70,21 @@ async def cleanup_old_metrics() -> None:
                     )
                 )
 
-                delete_result = await db.execute(
-                    delete(Metric)
-                    .where(
-                        Metric.server_id.in_(
-                            server_ids_subquery
+                # Mesma retenção para infraestrutura e banco de dados.
+                for model in (Metric, DatabaseMetric):
+                    delete_result = await db.execute(
+                        delete(model)
+                        .where(
+                            model.server_id.in_(
+                                server_ids_subquery
+                            )
+                        )
+                        .where(
+                            model.created_at < cutoff
                         )
                     )
-                    .where(
-                        Metric.created_at < cutoff
-                    )
-                )
 
-                total_deleted += delete_result.rowcount or 0
+                    total_deleted += delete_result.rowcount or 0
 
             await db.commit()
 

@@ -1,8 +1,9 @@
 from app.core.exceptions import ConflictError, UnauthorizedError
 from app.models.agent import AgentType
+from app.models.database_metric import DatabaseMetric
 from app.models.metric import Metric
 from app.repositories.metric_repository import MetricRepository
-from app.schemas.metric_schema import MetricCreate
+from app.schemas.metric_schema import DatabaseMetricCreate, MetricCreate
 from app.services.agent_service import AgentService
 
 
@@ -21,7 +22,6 @@ class MetricService:
         agent = await self.agent_service.authenticate(token)
 
         # A tabela metrics só modela infraestrutura (CPU, RAM, disco, rede).
-        # Métricas de banco terão contrato próprio.
         if agent.agent_type != AgentType.INFRASTRUCTURE:
             raise ConflictError("Este agente não envia métricas de infraestrutura.")
 
@@ -32,6 +32,25 @@ class MetricService:
         )
 
         # Agente desativado/apagado/com token trocado depois da autenticação.
+        if metric is None:
+            raise UnauthorizedError("Credenciais de agente inválidas")
+
+        return metric
+
+    # Método para registrar uma métrica enviada por um agente de banco de dados.
+    async def ingest_database(self, token: str, data: DatabaseMetricCreate) -> DatabaseMetric:
+        agent = await self.agent_service.authenticate(token)
+
+        # O servidor de banco só reporta saúde do banco (decisão de produto).
+        if agent.agent_type != AgentType.DATABASE:
+            raise ConflictError("Este agente não envia métricas de banco de dados.")
+
+        metric = await self.metric_repository.create_database_metric_for_agent(
+            agent_id=agent.id,
+            token_hash=agent.token_hash,
+            data=data,
+        )
+
         if metric is None:
             raise UnauthorizedError("Credenciais de agente inválidas")
 
