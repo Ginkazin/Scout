@@ -288,11 +288,11 @@ async def test_list_filters_customer_and_owner(
     response = await client.get(collection(customer), headers=owner[1])
     assert response.status_code == 200
     assert [item["id"] for item in response.json()] == [str(owned.id)]
-    # Contrato atual: coleção de cliente alheio/inexistente retorna lista vazia.
+    # Cliente alheio e inexistente retornam o mesmo erro, sem revelar sua existência.
     for path in (collection(foreign), f"/customers/{uuid4()}/servers"):
         response = await client.get(path, headers=owner[1])
-        assert response.status_code == 200
-        assert response.json() == []
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Cliente não encontrado"}
 
 
 async def test_list_empty_customer(client, owner, customer):
