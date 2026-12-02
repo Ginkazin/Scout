@@ -4,8 +4,10 @@ from pathlib import Path
 import tomllib
 from urllib.parse import urlsplit
 
+import secret_protection
 
-def read_text_file(path: Path, limit: int, description: str) -> str:
+
+def read_bytes_file(path: Path, limit: int, description: str) -> bytes:
     try:
         with path.open("rb") as file:
             content = file.read(limit + 1)
@@ -16,6 +18,12 @@ def read_text_file(path: Path, limit: int, description: str) -> str:
 
     if len(content) > limit:
         raise ValueError(f"{description} excede o tamanho permitido.")
+
+    return content
+
+
+def read_text_file(path: Path, limit: int, description: str) -> str:
+    content = read_bytes_file(path, limit, description)
 
     try:
         return content.decode("utf-8")
@@ -115,6 +123,34 @@ def read_config_file() -> tuple[Path, dict] | None:
     return config_path, configuration
 
 
+def secret_protection_of(configuration: dict) -> str:
+    # "none" (padrão, desenvolvimento/Linux por enquanto) ou "dpapi" (instalador Windows).
+    protection = configuration.get("secret_protection", "none")
+
+    if protection not in secret_protection.SUPPORTED_PROTECTIONS:
+        raise ValueError(
+            "secret_protection inválido. Valores aceitos: "
+            + ", ".join(secret_protection.SUPPORTED_PROTECTIONS) + "."
+        )
+
+    return protection
+
+
+def read_secret(path: Path, protection: str, description: str) -> str:
+    if protection == "dpapi":
+        # O blob DPAPI é maior que o texto; 16 KB sobra para segredos de até 4 KB.
+        return secret_protection.unprotect(
+            read_bytes_file(path, limit=16 * 1024, description=description)
+        )
+
+    return read_text_file(path, limit=4096, description=description)
+
+
+def resolve_path(config_path: Path, value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else config_path.parent / path
+
+
 def load_configuration() -> tuple[str, str]:
     loaded = read_config_file()
 
@@ -136,14 +172,9 @@ def load_configuration() -> tuple[str, str]:
     if not isinstance(token_file, str) or not token_file.strip():
         raise ValueError("Informe token_file na configuração.")
 
-    token_path = Path(token_file)
-
-    if not token_path.is_absolute():
-        token_path = config_path.parent / token_path
-
-    token = read_text_file(
-        token_path,
-        limit=4096,
+    token = read_secret(
+        resolve_path(config_path, token_file),
+        secret_protection_of(configuration),
         description="o arquivo do token",
     )
 
@@ -208,14 +239,10 @@ def load_database_configuration() -> DatabaseConfig:
     if not isinstance(ssl, bool):
         raise ValueError("database.ssl precisa ser true ou false.")
 
-    password_path = Path(text_fields["password_file"])
-    if not password_path.is_absolute():
-        password_path = config_path.parent / password_path
-
     # Só remove a quebra de linha final; espaços podem fazer parte da senha.
-    password = read_text_file(
-        password_path,
-        limit=4096,
+    password = read_secret(
+        resolve_path(config_path, text_fields["password_file"]),
+        secret_protection_of(configuration),
         description="o arquivo da senha do banco",
     ).rstrip("\r\n")
 

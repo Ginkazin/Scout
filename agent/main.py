@@ -2,16 +2,17 @@ from http.client import HTTPException
 import json
 import logging
 import platform
+import sys
+import threading
 import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import (
-    HTTPRedirectHandler,
-    Request,
-    build_opener,
-)
+from urllib.request import Request
 from collectors.database import create_database_collector
 from collectors.infrastructure import InfrastructureCollector
 from config import load_configuration, load_database_configuration
+from http_utils import build_safe_opener
 
 
 AGENT_VERSION = "1.0.0"
@@ -21,10 +22,6 @@ REQUEST_TIMEOUT_SECONDS = 10
 logger = logging.getLogger("scout.agent")
 
 
-class NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Não encaminha a credencial para outro endereço.
-        return None
 
 def send_heartbeat(opener, api_url: str, token: str) -> bool:
     payload = json.dumps(
@@ -271,12 +268,26 @@ def fetch_runtime_config(
 
     return configuration
 
-def main() -> int:
+def configure_logging(log_file: Path | None = None) -> None:
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+
+    if log_file is not None:
+        # Serviço não tem console: grava em arquivo com rotação (3 x 5 MB).
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        handlers = [RotatingFileHandler(
+            log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8",
+        )]
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers,
+        force=True,
     )
 
+
+def run_agent(stop_event: threading.Event) -> int:
+    """Loop principal. Termina quando stop_event é sinalizado (parada do serviço)."""
     try:
         api_url, token = load_configuration()
     except ValueError as exc:
@@ -292,7 +303,7 @@ def main() -> int:
         )
         return 1
 
-    opener = build_opener(NoRedirectHandler())
+    opener = build_safe_opener()
     previous_configuration = None
     infrastructure_collector = None
     database_collector = None
@@ -304,97 +315,127 @@ def main() -> int:
         local_os,
     )
 
-    try:
-        while True:
-            cycle_start = time.monotonic()
+    while not stop_event.is_set():
+        cycle_start = time.monotonic()
 
-            configuration = fetch_runtime_config(
-                opener,
-                api_url,
-                token,
-            )
+        configuration = fetch_runtime_config(
+            opener,
+            api_url,
+            token,
+        )
 
-            if configuration is not None:
-                expected_os = configuration["server_os_family"]
-                agent_type = configuration["agent_type"]
+        if configuration is not None:
+            expected_os = configuration["server_os_family"]
+            agent_type = configuration["agent_type"]
 
-                if expected_os != local_os:
-                    logger.error(
-                        "Sistema incompatível: cadastro=%s, máquina=%s. "
-                        "Confira o token e o servidor selecionado no Scout.",
-                        expected_os,
-                        local_os,
-                    )
-                else:
-                    configuration_key = (
+            if expected_os != local_os:
+                logger.error(
+                    "Sistema incompatível: cadastro=%s, máquina=%s. "
+                    "Confira o token e o servidor selecionado no Scout.",
+                    expected_os,
+                    local_os,
+                )
+            else:
+                configuration_key = (
+                    agent_type,
+                    expected_os,
+                )
+
+                if configuration_key != previous_configuration:
+                    logger.info(
+                        "Configuração validada: tipo=%s, sistema=%s.",
                         agent_type,
                         expected_os,
                     )
+                    previous_configuration = configuration_key
 
-                    if configuration_key != previous_configuration:
-                        logger.info(
-                            "Configuração validada: tipo=%s, sistema=%s.",
-                            agent_type,
-                            expected_os,
-                        )
-                        previous_configuration = configuration_key
+                heartbeat_ok = send_heartbeat(opener, api_url, token)
 
-                    heartbeat_ok = send_heartbeat(opener, api_url, token)
+                if agent_type == "INFRASTRUCTURE":
+                    if infrastructure_collector is None:
+                        # O primeiro ciclo só prepara a base (CPU e contadores
+                        # de rede); a primeira coleta útil sai no ciclo seguinte.
+                        infrastructure_collector = InfrastructureCollector()
+                        logger.info("Coleta de métricas inicia no próximo ciclo.")
+                    else:
+                        # Coleta todo ciclo, mesmo se o envio falhar, para que
+                        # a diferença de rede continue sendo de um intervalo só.
+                        metrics = collect_infrastructure(infrastructure_collector)
 
-                    if agent_type == "INFRASTRUCTURE":
-                        if infrastructure_collector is None:
-                            # O primeiro ciclo só prepara a base (CPU e contadores
-                            # de rede); a primeira coleta útil sai no ciclo seguinte.
-                            infrastructure_collector = InfrastructureCollector()
-                            logger.info("Coleta de métricas inicia no próximo ciclo.")
-                        else:
-                            # Coleta todo ciclo, mesmo se o envio falhar, para que
-                            # a diferença de rede continue sendo de um intervalo só.
-                            metrics = collect_infrastructure(infrastructure_collector)
+                        if metrics is not None and heartbeat_ok:
+                            send_metrics(
+                                opener, api_url, token, metrics,
+                                summary=infrastructure_summary(metrics),
+                            )
 
-                            if metrics is not None and heartbeat_ok:
-                                send_metrics(
-                                    opener, api_url, token, metrics,
-                                    summary=infrastructure_summary(metrics),
-                                )
+                elif agent_type == "DATABASE":
+                    if database_collector is None and not database_config_error:
+                        try:
+                            database_collector = create_database_collector(
+                                load_database_configuration()
+                            )
+                            logger.info(
+                                "Monitoramento de banco configurado: %s.",
+                                database_collector.engine,
+                            )
+                        except ValueError as exc:
+                            # Configuração local errada não se corrige sozinha:
+                            # avisa uma vez e só tenta de novo ao reiniciar o serviço.
+                            logger.error("%s", exc)
+                            database_config_error = True
 
-                    elif agent_type == "DATABASE":
-                        if database_collector is None and not database_config_error:
-                            try:
-                                database_collector = create_database_collector(
-                                    load_database_configuration()
-                                )
-                                logger.info(
-                                    "Monitoramento de banco configurado: %s.",
-                                    database_collector.engine,
-                                )
-                            except ValueError as exc:
-                                # Configuração local errada não se corrige sozinha:
-                                # avisa uma vez e só tenta de novo ao reiniciar o serviço.
-                                logger.error("%s", exc)
-                                database_config_error = True
+                    if database_collector is not None:
+                        metrics = collect_database(database_collector)
 
-                        if database_collector is not None:
-                            metrics = collect_database(database_collector)
+                        if metrics is not None and heartbeat_ok:
+                            send_metrics(
+                                opener, api_url, token, metrics,
+                                path="/agent/database-metrics",
+                                summary=database_summary(metrics),
+                            )
 
-                            if metrics is not None and heartbeat_ok:
-                                send_metrics(
-                                    opener, api_url, token, metrics,
-                                    path="/agent/database-metrics",
-                                    summary=database_summary(metrics),
-                                )
+        elapsed = time.monotonic() - cycle_start
+        remaining = max(
+            0,
+            HEARTBEAT_INTERVAL_SECONDS - elapsed,
+        )
 
-            elapsed = time.monotonic() - cycle_start
-            remaining = max(
-                0,
-                HEARTBEAT_INTERVAL_SECONDS - elapsed,
-            )
+        # wait() acorda na hora se o serviço pedir parada.
+        if stop_event.wait(remaining):
+            break
 
-            time.sleep(remaining)
+    logger.info("Scout Agent encerrado.")
+    return 0
 
+
+def run_console() -> int:
+    configure_logging()
+    stop_event = threading.Event()
+
+    try:
+        return run_agent(stop_event)
     except KeyboardInterrupt:
         logger.info("Scout Agent encerrado.")
         return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+
+    if not argv:
+        # Sem argumentos: modo console (desenvolvimento).
+        return run_console()
+
+    if argv[0] == "service":
+        # Chamado pelo Gerenciador de Serviços do Windows.
+        from windows_service import run_service
+
+        return run_service(run_agent, configure_logging)
+
+    from installer import main as installer_main
+
+    return installer_main(argv)
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
