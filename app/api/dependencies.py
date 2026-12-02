@@ -18,6 +18,8 @@ from app.services.server_service import ServerService
 from app.repositories.agent_repository import AgentRepository
 from app.repositories.agent_installation_repository import AgentInstallationRepository
 from app.services.agent_service import AgentService
+from app.repositories.metric_repository import MetricRepository
+from app.services.metric_service import MetricService
 
 bearer_scheme = HTTPBearer()
 
@@ -117,4 +119,11 @@ def get_agent_service(db: AsyncSession = Depends(get_db, scope="function")) -> A
         agent_repository=AgentRepository(db),
         server_repository=ServerRepository(db),
         installation_repository=AgentInstallationRepository(db),
+    )
+
+# Dependency para obter uma instância do MetricService (autenticação via AgentService)
+def get_metric_service(db: AsyncSession = Depends(get_db, scope="function")) -> MetricService:
+    return MetricService(
+        agent_service=get_agent_service(db),
+        metric_repository=MetricRepository(db),
     )

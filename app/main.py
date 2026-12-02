@@ -6,6 +6,7 @@ from app.api.v1.router.server_router import router as server_router
 from app.api.v1.router.auth_router import router as auth_router
 from app.api.v1.router.customer_router import router as customer_router
 from app.api.v1.router.agent_router import router as agent_router
+from app.api.v1.router.metric_router import router as metric_router
 from app.core.database import engine
 from app.core.scheduler import start_scheduler, stop_scheduler
 
@@ -53,3 +54,4 @@ app.include_router(auth_router)
 app.include_router(customer_router)
 app.include_router(server_router)
 app.include_router(agent_router)
+app.include_router(metric_router)
