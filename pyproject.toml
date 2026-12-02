@@ -21,10 +21,15 @@ dependencies = [
 ]
 
 [dependency-groups]
+agent = [
+    "psutil>=7.2.2",
+]
 agent-build = [
+    { include-group = "agent" },
     "pyinstaller>=6.22.3",
 ]
 dev = [
+    { include-group = "agent" },
     "httpx>=0.28.1",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
